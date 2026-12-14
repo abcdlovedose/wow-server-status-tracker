@@ -4,82 +4,14 @@ const axios = require('axios');
 const FIREBASE_URL = process.env.FIREBASE_URL;
 
 const gameData = [
-  // --- RETAIL / MODERN WOW ---
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'americas', regionName: 'Americas & Oceania', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/us/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'europe', regionName: 'Europe', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/eu/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'korea', regionName: 'Korea', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/kr/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'taiwan', regionName: 'Taiwan', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/tw/server-status' }
 ];
 
-// Universal Parser: Retail ke liye
-function parseTextToServers(rawText) {
-  const servers = [];
-  const cleanText = rawText.replace(/\r?\n|\r/g, ' ').replace(/\s+/g, ' ').trim();
-
-  const strictRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(Normal|Roleplaying)\s+(New Players|Low|Medium|High|Full|Locked)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
-
-  let match;
-  while ((match = strictRegex.exec(cleanText)) !== null) {
-    let realmName = cleanRealmName(match[1]);
-    if (realmName.length > 1) {
-      servers.push({
-        status: 'Up',
-        realmName,
-        type: match[2],
-        population: match[3],
-        timezone: match[4],
-        category: match[5]
-      });
-    }
-  }
-
-  // Fallback flexible agar koi row chhoot jaye
-  if (servers.length === 0) {
-    const flexibleRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
-    while ((match = flexibleRegex.exec(cleanText)) !== null) {
-      let realmName = cleanRealmName(match[1]);
-      if (realmName.length > 1) {
-        servers.push({
-          status: 'Up',
-          realmName,
-          type: 'Normal',
-          population: 'Unknown',
-          timezone: match[2],
-          category: match[3]
-        });
-      }
-    }
-  }
-
-  const uniqueMap = new Map();
-  for (const s of servers) {
-    uniqueMap.set(s.realmName, s);
-  }
-  return Array.from(uniqueMap.values());
-}
-
-function cleanRealmName(name) {
-  let clean = name.trim();
-  const junkPrefixes = [
-    'Search ', 'All ', 'View ', 'Category ', 'Region ', 'Game Version ',
-    'World of Warcraft ', 'Americas & Oceania ', 'Europe ', 'Korea ', 'Taiwan ',
-    'Gold ', 'Token ', 'Status '
-  ];
-  for (const prefix of junkPrefixes) {
-    if (clean.startsWith(prefix)) {
-      clean = clean.slice(prefix.length).trim();
-    }
-  }
-  const parts = clean.split(' ');
-  if (parts.length > 3) {
-    clean = parts.slice(-2).join(' ');
-  }
-  return clean;
-}
-
 async function scrapeAllData() {
   console.log("1. Headless browser start kar raha hu...");
-  
   let browser;
   try {
     browser = await puppeteer.launch({
@@ -90,18 +22,13 @@ async function scrapeAllData() {
 
     for (const item of gameData) {
       console.log(`\n--- Scrape kar raha hu: ${item.versionName} -> ${item.regionName} ---`);
-      
       const page = await browser.newPage();
       
       try {
-        await page.goto(item.url, { 
-          waitUntil: 'networkidle2', 
-          timeout: 60000 
-        });
-
+        await page.goto(item.url, { waitUntil: 'networkidle2', timeout: 60000 });
         await new Promise(r => setTimeout(r, 8000));
 
-        // DOM extraction
+        // FIXED DOM Extraction: innerText se timezone aur category nikaalo
         let domServers = await page.evaluate(() => {
           const servers = [];
           const allElements = document.querySelectorAll('div, tr, li');
@@ -116,7 +43,6 @@ async function scrapeAllData() {
                 const childTexts = children.map(c => (c.innerText || '').trim());
                 const typeIdx = childTexts.findIndex(t => /^(Normal|Roleplaying)$/.test(t));
                 const popIdx = childTexts.findIndex(t => /^(New Players|Low|Medium|High|Full|Locked)$/.test(t));
-                const tzIdx = childTexts.findIndex(t => /^(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})$/.test(t));
                 
                 let realmName = '';
                 for (let i = 0; i < typeIdx; i++) {
@@ -128,7 +54,23 @@ async function scrapeAllData() {
                 
                 const hasDownIcon = el.querySelector('[class*="down"], [class*="red"], .icon-down');
                 const status = hasDownIcon ? 'Down' : 'Up';
-                const category = tzIdx !== -1 ? (childTexts[tzIdx + 1] || '') : '';
+
+                // FIX: Timezone aur Category ko el.innerText se nikaalo
+                let timezone = '';
+                let category = '';
+                
+                const tzMatch = text.match(/\b(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\b/);
+                if (tzMatch) {
+                  timezone = tzMatch[1];
+                  // Timezone ke baad ka text category hai
+                  const afterTz = text.split(tzMatch[0])[1];
+                  if (afterTz) {
+                    const catMatch = afterTz.trim().match(/^([A-Za-z\s]+?)(?:\s|$)/);
+                    if (catMatch) {
+                      category = catMatch[1].trim();
+                    }
+                  }
+                }
 
                 if (realmName && typeIdx !== -1 && popIdx !== -1) {
                   servers.push({
@@ -136,7 +78,7 @@ async function scrapeAllData() {
                     realmName,
                     type: childTexts[typeIdx],
                     population: childTexts[popIdx],
-                    timezone: tzIdx !== -1 ? childTexts[tzIdx] : '',
+                    timezone,
                     category
                   });
                 }
@@ -144,6 +86,7 @@ async function scrapeAllData() {
             }
           }
           
+          // Deduplicate
           const unique = [];
           const seen = new Set();
           for (const s of servers) {
@@ -157,11 +100,39 @@ async function scrapeAllData() {
 
         let finalServers = domServers;
 
-        // Agar DOM se kam aaye toh text parser use karo
+        // Fallback text parser agar DOM fail
         if (finalServers.length < 10) {
           console.log(`⚠️ DOM se sirf ${finalServers.length} servers mile, Text Parser use kar raha hu...`);
           const rawText = await page.evaluate(() => document.body.innerText);
-          finalServers = parseTextToServers(rawText);
+          
+          const cleanText = rawText.replace(/\r?\n|\r/g, ' ').replace(/\s+/g, ' ').trim();
+          const strictRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(Normal|Roleplaying)\s+(New Players|Low|Medium|High|Full|Locked)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
+          
+          let match;
+          while ((match = strictRegex.exec(cleanText)) !== null) {
+            let realmName = match[1].trim();
+            const junkPrefixes = ['Search ', 'All ', 'View ', 'Category ', 'Region ', 'Game Version ', 'World of Warcraft ', 'Americas & Oceania ', 'Europe ', 'Korea ', 'Taiwan ', 'Gold ', 'Token ', 'Status '];
+            for (const prefix of junkPrefixes) {
+              if (realmName.startsWith(prefix)) realmName = realmName.slice(prefix.length).trim();
+            }
+            const parts = realmName.split(' ');
+            if (parts.length > 3) realmName = parts.slice(-2).join(' ');
+            
+            if (realmName.length > 1) {
+              finalServers.push({
+                status: 'Up',
+                realmName,
+                type: match[2],
+                population: match[3],
+                timezone: match[4],
+                category: match[5]
+              });
+            }
+          }
+          
+          const uniqueMap = new Map();
+          for (const s of finalServers) uniqueMap.set(s.realmName, s);
+          finalServers = Array.from(uniqueMap.values());
         }
 
         const finalData = {
@@ -174,7 +145,6 @@ async function scrapeAllData() {
 
         if (finalServers.length === 0) {
           finalData.rawText = await page.evaluate(() => document.body.innerText);
-          finalData.note = "Structured data nahi mila, rawText debug ke liye save kiya";
           console.log("❌ 0 servers mile! rawText save kar raha hu debugging ke liye.");
         } else {
           console.log(`✅ Structured data ready! ${finalServers.length} servers mile.`);
