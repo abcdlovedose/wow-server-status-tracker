@@ -17,17 +17,39 @@ const gameData = [
   { version: 'classic', versionName: 'WoW Classic', region: 'taiwan', regionName: 'Taiwan', url: 'https://worldofwarcraft.blizzard.com/en-us/classic1x/tw/server-status' }
 ];
 
-// Universal Parser: Retail aur Classic dono ke liye
-function parseTextToServers(rawText, versionType) {
+// Junk prefix cleaner
+function cleanRealmName(name) {
+  let clean = (name || '').trim();
+  const junkPrefixes = [
+    'Search ', 'All ', 'View ', 'Category ', 'Region ', 'Game Version ',
+    'World of Warcraft ', 'Americas & Oceania ', 'Europe ', 'Korea ', 'Taiwan ',
+    'Gold ', 'Token ', 'Status ', 'Classic ', 'Hardcore ', 'Season of Discovery '
+  ];
+  for (const prefix of junkPrefixes) {
+    if (clean.startsWith(prefix)) {
+      clean = clean.slice(prefix.length).trim();
+    }
+  }
+  // Agar bahut lamba sentence hai toh aakhri 2 words lo
+  const parts = clean.split(' ');
+  if (parts.length > 3) {
+    clean = parts.slice(-2).join(' ');
+  }
+  return clean;
+}
+
+// Universal Regex Parser (Retail + Classic)
+function parseTextToServers(rawText) {
   const servers = [];
+  // Sab newlines ko space banao
   const cleanText = rawText.replace(/\r?\n|\r/g, ' ').replace(/\s+/g, ' ').trim();
 
-  // Pehle try karo strict pattern (Retail ke liye):
+  // 1. Strict Regex (Retail style: Name + Type + Pop + TZ + Category)
   const strictRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(Normal|Roleplaying)\s+(New Players|Low|Medium|High|Full|Locked)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
 
   let match;
   while ((match = strictRegex.exec(cleanText)) !== null) {
-    let realmName = cleanRealmName(match[1]);
+    const realmName = cleanRealmName(match[1]);
     if (realmName.length > 1) {
       servers.push({
         status: 'Up',
@@ -40,15 +62,11 @@ function parseTextToServers(rawText, versionType) {
     }
   }
 
-  // Agar strict se kuch nahi mila (ya Classic hai), toh flexible pattern use karo
+  // 2. Agar 0 mile toh Flexible Regex (Classic style: Name + TZ + Category, Type/Pop optional)
   if (servers.length === 0) {
-    // Flexible: RealmName + Timezone + Category (Type/Population optional)
-    // Ye pattern Classic pages ke liye hai jahan columns alag hain
     const flexibleRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
-
     while ((match = flexibleRegex.exec(cleanText)) !== null) {
-      let realmName = cleanRealmName(match[1]);
-      // Type/Population default set karo
+      const realmName = cleanRealmName(match[1]);
       if (realmName.length > 1) {
         servers.push({
           status: 'Up',
@@ -62,32 +80,30 @@ function parseTextToServers(rawText, versionType) {
     }
   }
 
+  // 3. Agar ab bhi 0 mile (Classic me kabhi sirf RealmName + Normal + TZ hota hai bina Country ke)
+  if (servers.length === 0) {
+    const ultraFlexRegex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(Normal|Roleplaying)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})/g;
+    while ((match = ultraFlexRegex.exec(cleanText)) !== null) {
+      const realmName = cleanRealmName(match[1]);
+      if (realmName.length > 1) {
+        servers.push({
+          status: 'Up',
+          realmName,
+          type: match[2],
+          population: 'Unknown',
+          timezone: match[3],
+          category: 'Unknown'
+        });
+      }
+    }
+  }
+
   // Deduplicate
   const uniqueMap = new Map();
   for (const s of servers) {
     uniqueMap.set(s.realmName, s);
   }
   return Array.from(uniqueMap.values());
-}
-
-// Helper: Junk prefixes hatao
-function cleanRealmName(name) {
-  let clean = name.trim();
-  const junkPrefixes = [
-    'Search ', 'All ', 'View ', 'Category ', 'Region ', 'Game Version ',
-    'World of Warcraft ', 'Americas & Oceania ', 'Europe ', 'Korea ', 'Taiwan ',
-    'Gold ', 'Token ', 'Status ', 'Classic ', 'Hardcore '
-  ];
-  for (const prefix of junkPrefixes) {
-    if (clean.startsWith(prefix)) {
-      clean = clean.slice(prefix.length).trim();
-    }
-  }
-  const parts = clean.split(' ');
-  if (parts.length > 3) {
-    clean = parts.slice(-2).join(' ');
-  }
-  return clean;
 }
 
 async function scrapeAllData() {
@@ -105,6 +121,8 @@ async function scrapeAllData() {
       console.log(`\n--- Scrape kar raha hu: ${item.versionName} -> ${item.regionName} ---`);
       
       const page = await browser.newPage();
+      // User-Agent set karo taaki Blizzard block na kare
+      await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
       
       try {
         await page.goto(item.url, { 
@@ -112,56 +130,98 @@ async function scrapeAllData() {
           timeout: 60000 
         });
 
-        await new Promise(r => setTimeout(r, 8000));
+        // Classic pages ke liye 10 second wait
+        await new Promise(r => setTimeout(r, 10000));
 
-        // DOM extraction
+        // DOM Extraction (Universal: table, role=row, ya div grid)
         let domServers = await page.evaluate(() => {
           const servers = [];
-          const allElements = document.querySelectorAll('div, tr, li');
           
-          for (const el of allElements) {
-            const text = el.innerText || '';
-            if (text.length < 20 || text.length > 250) continue;
-            
-            if (/\b(Normal|Roleplaying)\b/.test(text) && /\b(New Players|Low|Medium|High|Full|Locked)\b/.test(text)) {
-              const children = Array.from(el.children);
-              if (children.length >= 4 && children.length <= 10) {
-                const childTexts = children.map(c => (c.innerText || '').trim());
-                const typeIdx = childTexts.findIndex(t => /^(Normal|Roleplaying)$/.test(t));
-                const popIdx = childTexts.findIndex(t => /^(New Players|Low|Medium|High|Full|Locked)$/.test(t));
-                const tzIdx = childTexts.findIndex(t => /^(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})$/.test(t));
-                
+          // Strategy A: Direct table rows
+          const tableRows = document.querySelectorAll('table tbody tr, [role="row"]');
+          tableRows.forEach(row => {
+            const cells = row.querySelectorAll('td, [role="cell"]');
+            if (cells.length >= 4) {
+              const texts = Array.from(cells).map(c => (c.innerText || '').trim());
+              const typeIdx = texts.findIndex(t => /^(Normal|Roleplaying)$/.test(t));
+              const popIdx = texts.findIndex(t => /^(New Players|Low|Medium|High|Full|Locked)$/.test(t));
+              const tzIdx = texts.findIndex(t => /^(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})$/.test(t));
+              
+              if (typeIdx !== -1 || tzIdx !== -1) {
                 let realmName = '';
-                for (let i = 0; i < typeIdx; i++) {
-                  if (childTexts[i] && childTexts[i].length > 1 && childTexts[i] !== 'View') {
-                    realmName = childTexts[i];
+                for (let i = 0; i < (typeIdx !== -1 ? typeIdx : tzIdx); i++) {
+                  if (texts[i] && texts[i].length > 1 && texts[i] !== 'View') {
+                    realmName = texts[i];
                     break;
                   }
                 }
-                
-                const hasDownIcon = el.querySelector('[class*="down"], [class*="red"], .icon-down');
-                const status = hasDownIcon ? 'Down' : 'Up';
-                const category = tzIdx !== -1 ? (childTexts[tzIdx + 1] || '') : '';
-
-                if (realmName && typeIdx !== -1 && popIdx !== -1) {
+                if (realmName) {
+                  const hasDown = row.querySelector('[class*="down"], [class*="red"]');
                   servers.push({
-                    status,
+                    status: hasDown ? 'Down' : 'Up',
                     realmName,
-                    type: childTexts[typeIdx],
-                    population: childTexts[popIdx],
-                    timezone: tzIdx !== -1 ? childTexts[tzIdx] : '',
-                    category
+                    type: typeIdx !== -1 ? texts[typeIdx] : 'Normal',
+                    population: popIdx !== -1 ? texts[popIdx] : 'Unknown',
+                    timezone: tzIdx !== -1 ? texts[tzIdx] : '',
+                    category: tzIdx !== -1 ? (texts[tzIdx + 1] || '') : ''
                   });
                 }
               }
             }
+          });
+
+          // Strategy B: Div-based rows (agar table nahi mila)
+          if (servers.length === 0) {
+            const allDivs = document.querySelectorAll('div');
+            for (const div of allDivs) {
+              const text = div.innerText || '';
+              if (text.length < 15 || text.length > 250) continue;
+
+              // Check karo ki isme timezone ya type hai
+              const hasType = /\b(Normal|Roleplaying)\b/.test(text);
+              const hasTz = /\b(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\b/.test(text);
+              
+              if (hasType || hasTz) {
+                const children = Array.from(div.children);
+                if (children.length >= 3 && children.length <= 10) {
+                  const childTexts = children.map(c => (c.innerText || '').trim());
+                  const typeIdx = childTexts.findIndex(t => /^(Normal|Roleplaying)$/.test(t));
+                  const popIdx = childTexts.findIndex(t => /^(New Players|Low|Medium|High|Full|Locked)$/.test(t));
+                  const tzIdx = childTexts.findIndex(t => /^(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})$/.test(t));
+
+                  if (typeIdx !== -1 || tzIdx !== -1) {
+                    let realmName = '';
+                    const limit = typeIdx !== -1 ? typeIdx : tzIdx;
+                    for (let i = 0; i < limit; i++) {
+                      if (childTexts[i] && childTexts[i].length > 1 && childTexts[i] !== 'View') {
+                        realmName = childTexts[i];
+                        break;
+                      }
+                    }
+                    if (realmName) {
+                      const hasDown = div.querySelector('[class*="down"], [class*="red"]');
+                      servers.push({
+                        status: hasDown ? 'Down' : 'Up',
+                        realmName,
+                        type: typeIdx !== -1 ? childTexts[typeIdx] : 'Normal',
+                        population: popIdx !== -1 ? childTexts[popIdx] : 'Unknown',
+                        timezone: tzIdx !== -1 ? childTexts[tzIdx] : '',
+                        category: tzIdx !== -1 ? (childTexts[tzIdx + 1] || '') : ''
+                      });
+                    }
+                  }
+                }
+              }
+            }
           }
-          
+
+          // Deduplicate
           const unique = [];
           const seen = new Set();
           for (const s of servers) {
-            if (!seen.has(s.realmName)) {
-              seen.add(s.realmName);
+            const key = s.realmName.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
               unique.push(s);
             }
           }
@@ -170,11 +230,17 @@ async function scrapeAllData() {
 
         let finalServers = domServers;
 
-        // Agar DOM se kam aaye toh text parser use karo
-        if (finalServers.length < 10) {
+        // Agar DOM se kam aaye toh Text Parser
+        if (finalServers.length < 5) {
           console.log(`⚠️ DOM se sirf ${finalServers.length} servers mile, Text Parser use kar raha hu...`);
           const rawText = await page.evaluate(() => document.body.innerText);
-          finalServers = parseTextToServers(rawText, item.version);
+          
+          // Debug ke liye pehle 500 characters print karo agar 0 mile
+          if (finalServers.length === 0) {
+            console.log("🔍 Debug RawText Preview (first 500 chars):", rawText.slice(0, 500));
+          }
+          
+          finalServers = parseTextToServers(rawText);
         }
 
         const finalData = {
