@@ -28,7 +28,7 @@ async function scrapeAllData() {
         await page.goto(item.url, { waitUntil: 'networkidle2', timeout: 60000 });
         await new Promise(r => setTimeout(r, 8000));
 
-        // FIXED DOM Extraction: innerText se timezone aur category nikaalo
+        // FIXED DOM Extraction
         let domServers = await page.evaluate(() => {
           const servers = [];
           const allElements = document.querySelectorAll('div, tr, li');
@@ -52,23 +52,37 @@ async function scrapeAllData() {
                   }
                 }
                 
-                const hasDownIcon = el.querySelector('[class*="down"], [class*="red"], .icon-down');
-                const status = hasDownIcon ? 'Down' : 'Up';
+                // FIX STATUS: Check all icons
+                let status = 'Up';
+                // Check for Lock icon (Population Locked ya svg lock)
+                if (childTexts[popIdx] === 'Locked' || el.innerHTML.includes('lock') || el.innerHTML.includes('Lock')) {
+                  status = 'Locked';
+                } 
+                // Check for Down icon (red cross, class down)
+                else if (el.querySelector('[class*="down"], [class*="red"], .icon-down') || el.innerHTML.includes('icon-down')) {
+                  status = 'Down';
+                }
 
-                // FIX: Timezone aur Category ko el.innerText se nikaalo
+                // FIX TIMEZONE & CATEGORY: Use full row text with regex
                 let timezone = '';
                 let category = '';
                 
+                // Match timezone anywhere in the row text
                 const tzMatch = text.match(/\b(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\b/);
                 if (tzMatch) {
                   timezone = tzMatch[1];
-                  // Timezone ke baad ka text category hai
-                  const afterTz = text.split(tzMatch[0])[1];
-                  if (afterTz) {
-                    const catMatch = afterTz.trim().match(/^([A-Za-z\s]+?)(?:\s|$)/);
-                    if (catMatch) {
-                      category = catMatch[1].trim();
-                    }
+                  
+                  // Extract text after timezone
+                  const afterTz = text.slice(text.indexOf(tzMatch[0]) + tzMatch[0].length).trim();
+                  
+                  // Match known categories from the list
+                  const catMatch = afterTz.match(/^(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/);
+                  if (catMatch) {
+                    category = catMatch[1];
+                  } else {
+                    // Fallback: first 1-2 words
+                    const fallback = afterTz.match(/^([A-Za-z]+(?:\s[A-Za-z]+)?)/);
+                    if (fallback) category = fallback[1].trim();
                   }
                 }
 
@@ -100,7 +114,7 @@ async function scrapeAllData() {
 
         let finalServers = domServers;
 
-        // Fallback text parser agar DOM fail
+        // Fallback text parser
         if (finalServers.length < 10) {
           console.log(`⚠️ DOM se sirf ${finalServers.length} servers mile, Text Parser use kar raha hu...`);
           const rawText = await page.evaluate(() => document.body.innerText);
@@ -120,7 +134,7 @@ async function scrapeAllData() {
             
             if (realmName.length > 1) {
               finalServers.push({
-                status: 'Up',
+                status: match[3] === 'Locked' ? 'Locked' : 'Up', // Locked status infer from population
                 realmName,
                 type: match[2],
                 population: match[3],
