@@ -4,57 +4,76 @@ const axios = require('axios');
 const FIREBASE_URL = process.env.FIREBASE_URL;
 
 const gameData = [
+  // --- RETAIL / MODERN WOW ---
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'americas', regionName: 'Americas & Oceania', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/us/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'europe', regionName: 'Europe', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/eu/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'korea', regionName: 'Korea', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/kr/server-status' },
   { version: 'retail', versionName: 'Retail / Modern WoW', region: 'taiwan', regionName: 'Taiwan', url: 'https://worldofwarcraft.blizzard.com/en-us/worldsoul/tw/server-status' },
+
+  // --- WOW CLASSIC ---
   { version: 'classic', versionName: 'WoW Classic', region: 'americas', regionName: 'Americas & Oceania', url: 'https://worldofwarcraft.blizzard.com/en-us/classic1x/us/server-status' },
   { version: 'classic', versionName: 'WoW Classic', region: 'europe', regionName: 'Europe', url: 'https://worldofwarcraft.blizzard.com/en-us/classic1x/eu/server-status' },
   { version: 'classic', versionName: 'WoW Classic', region: 'korea', regionName: 'Korea', url: 'https://worldofwarcraft.blizzard.com/en-us/classic1x/kr/server-status' },
   { version: 'classic', versionName: 'WoW Classic', region: 'taiwan', regionName: 'Taiwan', url: 'https://worldofwarcraft.blizzard.com/en-us/classic1x/tw/server-status' }
 ];
 
-// Text parser jo "View" delimiter aur patterns ko samajhta hai
+// Exact Regex Parser: RealmName + Type + Population + Timezone + Category
 function parseTextToServers(rawText) {
   const servers = [];
-  // "View" ko delimiter maan kar split karo
-  const blocks = rawText.split('View');
-  
-  for (let i = 0; i < blocks.length - 1; i++) {
-    let block = blocks[i].trim();
-    // Pichle block ke baad "View" hai, toh agle block ka pehla part realm name hoga
-    // Lekin current block me pichle server ka data hai, aur next block ka realm name start hoga
-  }
-  
-  // Better approach: Regex se pattern match karo
-  // Pattern: RealmName (letters, spaces, apostrophes, hyphens) followed by Type (Normal/Roleplaying) followed by Population
-  const text = rawText.replace(/\s+/g, ' ');
-  
-  // Regex: (Realm Name) (Normal|Roleplaying) (New Players|Low|Medium|High|Full|Locked)
-  const regex = /([A-Za-z0-9'\-\. ]+?)\s+(Normal|Roleplaying)\s+(New Players|Low|Medium|High|Full|Locked)/g;
-  
+  // Sab text ko single line me convert karo taaki newline/space ki dikkat na ho
+  const cleanText = rawText.replace(/\r?\n|\r/g, ' ').replace(/\s+/g, ' ').trim();
+
+  // Regex Pattern:
+  // 1. RealmName: letters, numbers, spaces, apostrophe, hyphen (min 2 chars)
+  // 2. Type: Normal | Roleplaying
+  // 3. Population: New Players | Low | Medium | High | Full | Locked
+  // 4. Timezone: CST | PST | MST | EST | CET | KST | AEDT | GMT±HH:MM
+  // 5. Category: United States | Brazil | Oceanic | Latin America | German | English | French | Spanish | Russian | Italian | Korea | Taiwan | Global
+  const regex = /([A-Za-z][A-Za-z0-9'\-\. ]{1,40}?)\s+(Normal|Roleplaying)\s+(New Players|Low|Medium|High|Full|Locked)\s+(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})\s+(United States|Brazil|Oceanic|Latin America|German|English|French|Spanish|Russian|Italian|Korea|Taiwan|Global)/g;
+
   let match;
-  while ((match = regex.exec(text)) !== null) {
-    const realmName = match[1].trim();
-    const type = match[2];
-    const population = match[3];
+  while ((match = regex.exec(cleanText)) !== null) {
+    let realmName = match[1].trim();
     
-    // Realm name me se agar koi prefix chipka hai (jaise View), toh clean karo
-    const cleanRealm = realmName.replace(/^.*View/, '').trim();
-    
-    if (cleanRealm && cleanRealm.length > 1 && !cleanRealm.includes('Status')) {
+    // Prefix cleanup: Agar pichle word se chipka hai (jaise "Search Aegwynn", "View Aerie Peak")
+    const junkPrefixes = [
+      'Search ', 'All ', 'View ', 'Category ', 'Region ', 'Game Version ',
+      'World of Warcraft ', 'Americas & Oceania ', 'Europe ', 'Korea ', 'Taiwan ',
+      'Gold ', 'Token ', 'Status '
+    ];
+    for (const prefix of junkPrefixes) {
+      if (realmName.startsWith(prefix)) {
+        realmName = realmName.slice(prefix.length).trim();
+      }
+    }
+
+    // Agar realmName me koi extra sentence aa gaya ho toh aakhri 1-2 words lo
+    if (realmName.includes(' ')) {
+      // Agar sentence jaisa lambs hai, toh last 2 words lo (realm names 1-3 words ke hote hain)
+      const parts = realmName.split(' ');
+      if (parts.length > 3) {
+        realmName = parts.slice(-2).join(' ');
+      }
+    }
+
+    if (realmName.length > 1) {
       servers.push({
-        status: 'Up', // Green tick nahi aa raha text me, default Up
-        realmName: cleanRealm,
-        type: type,
-        population: population,
-        timezone: '', // Text me nahi mil raha easily, DOM se aayega
-        category: ''
+        status: 'Up', // Icon DOM me hai, text me nahi. Default Up (Down hone par Blizzard icon change karta hai, jo hum DOM se alag handle karenge)
+        realmName: realmName,
+        type: match[2],
+        population: match[3],
+        timezone: match[4],
+        category: match[5]
       });
     }
   }
-  
-  return servers;
+
+  // Deduplicate by realmName
+  const uniqueMap = new Map();
+  for (const s of servers) {
+    uniqueMap.set(s.realmName, s);
+  }
+  return Array.from(uniqueMap.values());
 }
 
 async function scrapeAllData() {
@@ -79,72 +98,86 @@ async function scrapeAllData() {
           timeout: 60000 
         });
 
-        await new Promise(r => setTimeout(r, 6000));
+        // Wait for the server list to load
+        await new Promise(r => setTimeout(r, 8000)); // 8 sec wait for React render
 
-        // Step 1: Exact DOM structure dhoondo
-        const domServers = await page.evaluate(() => {
-          const result = [];
+        // Try to extract from DOM first (most accurate for Status and exact cells)
+        let domServers = await page.evaluate(() => {
+          const servers = [];
           
-          // Blizzard ke page par rows aksar div structure me hote hain
-          // Har row me 6 children/columns hote hain
-          // Hum un elements ko dhoondhte hain jinke andar "Normal" ya "Roleplaying" text ho
-          const allDivs = document.querySelectorAll('div');
+          // Find all elements that look like a server row by text pattern
+          // A row contains both Type and Population
+          const allElements = document.querySelectorAll('div, tr, li');
           
-          // Filter: aise divs jinke direct children me status icon, realm, type, pop, tz, category ho
-          // Ya phir jo rows ki tarah behave karte hain
-          for (const div of allDivs) {
-            const text = div.innerText || '';
-            // Row ka size chhota hota hai (ek server ka data)
-            if (text.length > 20 && text.length < 200) {
-              // Check karo ki isme "Normal" ya "Roleplaying" hai aur "United States" / "Korea" etc
-              const hasType = /\b(Normal|Roleplaying)\b/.test(text);
-              const hasPop = /\b(New Players|Low|Medium|High|Full|Locked)\b/.test(text);
-              
-              if (hasType && hasPop) {
-                // Is div ke andar ke children (cells) nikaalo
-                const children = Array.from(div.children).map(c => (c.innerText || '').trim());
+          for (const el of allElements) {
+            // Check if this element is a row: it should have direct children or itself contains specific texts
+            const text = el.innerText || '';
+            if (text.length < 20 || text.length > 250) continue; // row size filter
+
+            // Check for Type & Population presence
+            if (/\b(Normal|Roleplaying)\b/.test(text) && /\b(New Players|Low|Medium|High|Full|Locked)\b/.test(text)) {
+              // To avoid nested duplicates, check children count and size
+              const children = Array.from(el.children);
+              if (children.length >= 4 && children.length <= 10) {
+                // Extract fields from children innerText
+                const childTexts = children.map(c => (c.innerText || '').trim());
                 
-                if (children.length >= 4) {
-                  // Status icon check (green tick) - svg ya img
-                  const hasStatusIcon = div.querySelector('svg, img, [class*="status"]');
-                  
-                  result.push({
-                    status: hasStatusIcon ? 'Up' : 'Unknown',
-                    realmName: children[0] || '',
-                    type: children[1] || '',
-                    population: children[2] || '',
-                    timezone: children[3] || '',
-                    category: children[4] || ''
+                // Find indexes of type, population, timezone, category within childTexts
+                const typeIdx = childTexts.findIndex(t => /^(Normal|Roleplaying)$/.test(t));
+                const popIdx = childTexts.findIndex(t => /^(New Players|Low|Medium|High|Full|Locked)$/.test(t));
+                const tzIdx = childTexts.findIndex(t => /^(CST|PST|MST|EST|CET|KST|AEDT|GMT[+-]\d{2}:\d{2})$/.test(t));
+                
+                // Realm name is usually before type
+                let realmName = '';
+                for (let i = 0; i < typeIdx; i++) {
+                  if (childTexts[i] && childTexts[i].length > 1 && childTexts[i] !== 'View') {
+                    realmName = childTexts[i];
+                    break; // first valid text before type
+                  }
+                }
+                
+                // Status icon detection (svg/img inside first child or before realm)
+                const hasDownIcon = el.querySelector('[class*="down"], [class*="red"], .icon-down');
+                const status = hasDownIcon ? 'Down' : 'Up';
+                
+                const category = tzIdx !== -1 ? (childTexts[tzIdx + 1] || '') : '';
+
+                if (realmName && typeIdx !== -1 && popIdx !== -1) {
+                  servers.push({
+                    status,
+                    realmName,
+                    type: childTexts[typeIdx],
+                    population: childTexts[popIdx],
+                    timezone: tzIdx !== -1 ? childTexts[tzIdx] : '',
+                    category
                   });
                 }
               }
             }
           }
           
-          // Duplicate rows hatao (agar nested divs se same data aaya ho)
+          // Deduplicate by realmName
           const unique = [];
           const seen = new Set();
-          for (const s of result) {
-            const key = s.realmName + '|' + s.type;
-            if (!seen.has(key) && s.realmName.length > 1) {
-              seen.add(key);
+          for (const s of servers) {
+            if (!seen.has(s.realmName)) {
+              seen.add(s.realmName);
               unique.push(s);
             }
           }
-          
           return unique;
         });
 
         let finalServers = domServers;
 
-        // Step 2: Agar DOM fail, toh text parser use karo
-        if (finalServers.length === 0) {
-          console.log("⚠️ DOM se nahi mila, text parser use kar raha hu...");
+        // If DOM fails or returns very few, use regex parser on raw text
+        if (finalServers.length < 10) { // threshold, if less than 10, DOM likely failed
+          console.log(`⚠️ DOM se sirf ${finalServers.length} servers mile, Regex Text Parser use kar raha hu...`);
           const rawText = await page.evaluate(() => document.body.innerText);
           finalServers = parseTextToServers(rawText);
         }
 
-        // Step 3: Agar ab bhi 0, toh raw text save karo taaki debug kar sakein
+        // Final data object
         const finalData = {
           gameVersion: item.versionName,
           regionName: item.regionName,
@@ -156,9 +189,10 @@ async function scrapeAllData() {
         if (finalServers.length === 0) {
           finalData.rawText = await page.evaluate(() => document.body.innerText);
           finalData.note = "Structured data nahi mila, rawText debug ke liye save kiya";
+          console.log("❌ 0 servers mile! rawText save kar raha hu debugging ke liye.");
+        } else {
+          console.log(`✅ Structured data ready! ${finalServers.length} servers mile.`);
         }
-
-        console.log(`✅ Structured data ready! ${finalServers.length} servers mile`);
 
         const firebasePath = `wow_status/${item.version}/${item.region}.json`;
         await axios.put(`${FIREBASE_URL}/${firebasePath}`, finalData, { timeout: 15000 });
