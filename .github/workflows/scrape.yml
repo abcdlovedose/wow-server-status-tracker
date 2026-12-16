@@ -1,7 +1,7 @@
 name: WoW Server Status Tracker
 
 on:
-  schedule:
+  # schedule:
   #   - cron: '*/15 * * * *'
   workflow_dispatch:
 
